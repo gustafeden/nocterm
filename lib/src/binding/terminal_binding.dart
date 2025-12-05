@@ -5,6 +5,7 @@ import 'package:nocterm/nocterm.dart';
 import 'package:nocterm/src/framework/terminal_canvas.dart';
 import 'package:nocterm/src/navigation/render_theater.dart';
 import 'package:nocterm/src/rendering/scrollable_render_object.dart';
+import 'package:nocterm/src/image/image_cleanup.dart';
 
 import '../backend/terminal.dart' as term;
 import '../buffer.dart' as buf;
@@ -43,12 +44,13 @@ class TerminalBinding extends NoctermBinding with SchedulerBinding, HotReloadBin
   final _mouseTracker = MouseTracker();
   final _oscEventsController = StreamController<String>.broadcast();
 
+  /// Previous frame's buffer for differential rendering.
+  buf.Buffer? _previousBuffer;
+
   // Event-driven loop support
   final _eventLoopController = StreamController<void>.broadcast();
   Stream<void> get _eventLoopStream => _eventLoopController.stream;
 
-  /// Previous frame's buffer for differential rendering.
-  buf.Buffer? _previousBuffer;
   StreamSubscription? _inputSubscription;
   StreamSubscription? _resizeSubscription;
   StreamSubscription? _shutdownSubscription;
@@ -78,6 +80,12 @@ class TerminalBinding extends NoctermBinding with SchedulerBinding, HotReloadBin
     terminal.hideCursor();
     terminal.bindOSCStream(_oscEventsController.stream);
     terminal.clear();
+
+    // Initialize image cleanup manager with terminal writer
+    ImageCleanupManager.instance.setTerminalWriter((data) {
+      terminal.write(data);
+      terminal.flush();
+    });
 
     // Enable mouse tracking (SGR mode for better coordinate support)
     // ESC [ ? 1000 h - Send Mouse X & Y on button press and release
@@ -440,6 +448,11 @@ class TerminalBinding extends NoctermBinding with SchedulerBinding, HotReloadBin
       shutdownWithHotReload();
     } catch (_) {}
 
+    // Clear all images before leaving alternate screen
+    try {
+      ImageCleanupManager.instance.clearAllImages();
+    } catch (_) {}
+
     // Perform terminal cleanup synchronously
     try {
       // IMPORTANT: Disable mouse tracking BEFORE leaving alternate screen
@@ -776,6 +789,11 @@ class TerminalBinding extends NoctermBinding with SchedulerBinding, HotReloadBin
           continue;
         }
 
+        // Skip image placeholder cells - these will be rendered via sixel
+        if (cell.isImagePlaceholder) {
+          continue;
+        }
+
         // Cell changed - move cursor and write
         terminal.moveCursor(x, y);
 
@@ -812,6 +830,9 @@ class TerminalBinding extends NoctermBinding with SchedulerBinding, HotReloadBin
       terminal.write(TextStyle.reset);
     }
 
+    // Render pending sixel images
+    _renderPendingImages(buffer);
+
     terminal.flush();
   }
 
@@ -823,6 +844,16 @@ class TerminalBinding extends NoctermBinding with SchedulerBinding, HotReloadBin
     for (int y = 0; y < buffer.height; y++) {
       for (int x = 0; x < buffer.width; x++) {
         final cell = buffer.getCell(x, y);
+
+        // Skip image placeholder cells - write space to maintain positioning
+        if (cell.isImagePlaceholder) {
+          if (currentStyle != null) {
+            terminal.write(TextStyle.reset);
+            currentStyle = null;
+          }
+          terminal.write(' ');
+          continue;
+        }
 
         // Handle style
         final hasStyle = cell.style.color != null ||
@@ -860,7 +891,36 @@ class TerminalBinding extends NoctermBinding with SchedulerBinding, HotReloadBin
       terminal.write(TextStyle.reset);
     }
 
+    // Render pending sixel images
+    _renderPendingImages(buffer);
+
     terminal.flush();
+  }
+
+  /// Renders all pending sixel images from the buffer.
+  void _renderPendingImages(buf.Buffer buffer) {
+    // First, clear any regions that need cleanup (from unmounted images)
+    final cleanups = ImageCleanupManager.instance.consumePendingCleanups();
+    for (final region in cleanups) {
+      _clearImageRegion(region.x, region.y, region.width, region.height);
+    }
+
+    // Then render new sixel images
+    for (final image in buffer.pendingImages) {
+      terminal.writeSixel(image.sixelData, image.x, image.y);
+    }
+    buffer.clearPendingImages();
+  }
+
+  /// Clears an image region by writing spaces.
+  ///
+  /// This is used to clean up Sixel/iTerm2 images when they are unmounted,
+  /// since these protocols don't have native delete commands.
+  void _clearImageRegion(int x, int y, int width, int height) {
+    for (int row = 0; row < height; row++) {
+      terminal.moveCursor(x, y + row);
+      terminal.write(' ' * width);
+    }
   }
 
   /// The actual frame drawing logic, registered as a persistent callback.

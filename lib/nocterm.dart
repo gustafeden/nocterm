@@ -73,3 +73,7 @@ export 'src/rendering/debug.dart';
 
 // Widgets
 export 'src/widgets/nocterm_app.dart';
+
+// Image support
+export 'src/components/image.dart';
+export 'src/image/image_cleanup.dart' show ImageProtocol;

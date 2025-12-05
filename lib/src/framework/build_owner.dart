@@ -129,6 +129,10 @@ class _InactiveElements {
       assert(child._parent == element);
       _unmount(child);
     });
+    // Dispose the render object if this is a RenderObjectElement
+    if (element is RenderObjectElement) {
+      element.renderObject.dispose();
+    }
     // Then unmount this element
     element.unmount();
     assert(element._lifecycleState == _ElementLifecycle.defunct);
